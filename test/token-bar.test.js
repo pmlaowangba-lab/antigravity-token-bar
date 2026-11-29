@@ -571,3 +571,87 @@ test('8. 多源 T3 Code 会话上下文与 Gemini 限额聚合（quota-service +
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('9. quota-service 优先跟随 Antigravity state.vscdb 当前登录账号，换号后自动失效缓存并切换额度', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { createQuotaService } = require('../src/quota-service');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'atb-quota-acct-'));
+
+  try {
+    const tokenPath = path.join(tmpDir, 'acp_token.json');
+    fs.writeFileSync(
+      tokenPath,
+      JSON.stringify({
+        client_id: 'cid-test',
+        client_secret: 'csec-test',
+        refresh_token: '1//old-acp-refresh-token-should-not-win'
+      })
+    );
+
+    const stateDbPath = path.join(tmpDir, 'state.vscdb');
+    const db = new DatabaseSync(stateDbPath);
+    db.exec('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)');
+    const encodeAuth = (rt) => Buffer.from(Buffer.from(`prefix ${rt} suffix`).toString('base64')).toString('base64');
+    const encodeUser = (email) => Buffer.from(Buffer.from(`user ${email}`).toString('base64')).toString('base64');
+    const upsert = db.prepare('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)');
+    upsert.run('antigravityUnifiedStateSync.oauthToken', encodeAuth('1//acct-a-refresh-token-00000000000000000001'));
+    upsert.run('antigravityUnifiedStateSync.userStatus', encodeUser('alpha@example.com'));
+
+    const seenRefreshTokens = [];
+    const fakeFetch = async (url, opts) => {
+      if (String(url).includes('oauth2.googleapis.com/token')) {
+        const rt = new URLSearchParams(String(opts.body)).get('refresh_token');
+        seenRefreshTokens.push(rt);
+        const token = rt.includes('acct-a') ? 'ya29.token-a' : 'ya29.token-b';
+        return { ok: true, status: 200, json: async () => ({ access_token: token, expires_in: 3600 }) };
+      }
+      if (String(url).includes('retrieveUserQuotaSummary')) {
+        const isA = String(opts.headers.Authorization).includes('token-a');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            groups: [
+              {
+                displayName: 'Gemini Models',
+                buckets: [
+                  { bucketId: 'gemini-5h', window: '5h', remainingFraction: isA ? 0.55 : 0.97, resetTime: '2026-11-28T19:00:00Z' },
+                  { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: isA ? 0.66 : 0.99, resetTime: '2026-12-05T19:00:00Z' }
+                ]
+              }
+            ]
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ models: {} }) };
+    };
+
+    const svc = createQuotaService({
+      tokenPaths: [tokenPath],
+      stateDbPath,
+      fetchImpl: fakeFetch,
+      cacheTtlMs: 60_000
+    });
+
+    const resA = await svc.refresh(false);
+    assert.equal(resA.ok, true);
+    assert.equal(resA.source, 'antigravity-state-vscdb');
+    assert.equal(resA.accountEmail, 'alpha@example.com');
+    assert.equal(resA.groups.find(g => g.id === 'gemini-5h').remainingPercent, 55);
+
+    // 模拟在 Antigravity 内切换账号到 beta@example.com
+    upsert.run('antigravityUnifiedStateSync.oauthToken', encodeAuth('1//acct-b-refresh-token-00000000000000000002'));
+    upsert.run('antigravityUnifiedStateSync.userStatus', encodeUser('beta@example.com'));
+
+    // 即使在 cacheTtlMs 内且 force=false，换号也应自动失效缓存并拉取新账号额度
+    const resB = await svc.refresh(false);
+    assert.equal(resB.ok, true);
+    assert.equal(resB.accountEmail, 'beta@example.com');
+    assert.equal(resB.groups.find(g => g.id === 'gemini-5h').remainingPercent, 97);
+    assert.equal(resB.groups.find(g => g.id === 'gemini-weekly').remainingPercent, 99);
+    assert.equal(seenRefreshTokens.length, 2);
+    db.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

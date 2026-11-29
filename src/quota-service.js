@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -13,7 +14,7 @@ try {
 const DAILY_ENDPOINT = 'https://daily-cloudcode-pa.googleapis.com';
 const PROD_ENDPOINT = 'https://cloudcode-pa.googleapis.com';
 const ENDPOINTS = [DAILY_ENDPOINT, PROD_ENDPOINT];
-const CACHE_TTL_MS = 5_000;
+const CACHE_TTL_MS = 30_000;
 const TOKEN_REFRESH_BUFFER_MS = 60_000;
 
 function formatResetIn(resetTimeIso, nowMs = Date.now()) {
@@ -194,6 +195,78 @@ function buildQuotaPayload(summaryJson, modelsJson, nowMs = Date.now()) {
   };
 }
 
+function resolveAntigravityStateDbPath(home = os.homedir(), platform = process.platform) {
+  if (platform === 'darwin') {
+    return path.join(home, 'Library', 'Application Support', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
+  }
+  if (platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    return path.join(appData, 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
+  }
+  return path.join(home, '.config', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
+}
+
+function extractNestedBase64Strings(outerBase64) {
+  if (!outerBase64 || typeof outerBase64 !== 'string') return [];
+  let raw;
+  try {
+    raw = Buffer.from(outerBase64, 'base64');
+  } catch {
+    return [];
+  }
+  const results = [raw.toString('utf8')];
+  const rawAscii = raw.toString('latin1');
+  const matches = rawAscii.match(/[A-Za-z0-9+/]{16,}={0,2}/g) || [];
+  for (const m of matches) {
+    try {
+      results.push(Buffer.from(m, 'base64').toString('utf8'));
+    } catch {
+      // 忽略非法片段
+    }
+  }
+  return results;
+}
+
+function readAntigravityStateAuth(stateDbPath) {
+  if (!DatabaseSync || !stateDbPath || !fs.existsSync(stateDbPath)) return null;
+  let db = null;
+  try {
+    db = new DatabaseSync(stateDbPath, { readOnly: true });
+    const oauthRow = db.prepare("SELECT value FROM ItemTable WHERE key='antigravityUnifiedStateSync.oauthToken'").get();
+    const userRow = db.prepare("SELECT value FROM ItemTable WHERE key='antigravityUnifiedStateSync.userStatus'").get();
+
+    let refreshToken = '';
+    if (oauthRow && typeof oauthRow.value === 'string') {
+      for (const txt of extractNestedBase64Strings(oauthRow.value)) {
+        const m = txt.match(/1\/\/[A-Za-z0-9._-]+/);
+        if (m) {
+          refreshToken = m[0];
+          break;
+        }
+      }
+    }
+
+    let email = '';
+    if (userRow && typeof userRow.value === 'string') {
+      for (const txt of extractNestedBase64Strings(userRow.value)) {
+        const m = txt.match(/[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+/);
+        if (m) {
+          email = m[0];
+          break;
+        }
+      }
+    }
+
+    if (!refreshToken) return null;
+    const fingerprint = crypto.createHash('sha256').update(refreshToken).digest('hex').slice(0, 16);
+    return { refreshToken, email, fingerprint };
+  } catch {
+    return null;
+  } finally {
+    try { db && db.close(); } catch {}
+  }
+}
+
 function readCockpitQuotaPayload(home = os.homedir(), nowMs = Date.now()) {
   if (!DatabaseSync) return null;
   const dbPath = path.join(home, '.antigravity_cockpit', 'platform-quota-history-v1.sqlite');
@@ -205,9 +278,6 @@ function readCockpitQuotaPayload(home = os.homedir(), nowMs = Date.now()) {
       "SELECT account_id, MAX(observed_at) AS ts FROM quota_observations WHERE platform='antigravity' GROUP BY account_id ORDER BY ts DESC LIMIT 1"
     ).get();
     if (!latestAcc || !latestAcc.account_id) return null;
-    const observedMs = Number(latestAcc.ts) || 0;
-    // 若超过 6 小时无更新，视为过期并回退 OAuth 查询
-    if (observedMs > 0 && (nowMs - observedMs) > 6 * 3600 * 1000) return null;
 
     const rows = db.prepare(`
       SELECT q.metric, q.label, q.remaining, q.reset_at, q.observed_at
@@ -233,16 +303,23 @@ function readCockpitQuotaPayload(home = os.homedir(), nowMs = Date.now()) {
 
     const groups = [];
     const geminiModels = [];
+    let latestBucketObservedMs = 0;
 
     for (const r of rows) {
       const metric = String(r.metric || '');
       const pct = Math.max(0, Math.min(100, Math.round(Number(r.remaining))));
       if (!Number.isFinite(pct)) continue;
-      const resetIso = Number(r.reset_at) > 0 ? new Date(Number(r.reset_at)).toISOString() : null;
+      const obsMs = Number(r.observed_at) || 0;
+      const resetMs = Number(r.reset_at) || 0;
+      const resetIso = resetMs > 0 ? new Date(resetMs).toISOString() : null;
       const resetInText = formatResetIn(resetIso, nowMs);
       const tone = quotaTone(pct);
 
       if (bucketDefs[metric]) {
+        // 单个分组超过 6 小时未更新，或 reset_at 已过期超过 10 分钟，视为历史陈旧数据
+        if (obsMs > 0 && (nowMs - obsMs) > 6 * 3600 * 1000) continue;
+        if (resetMs > 0 && (nowMs - resetMs) > 10 * 60 * 1000) continue;
+        if (obsMs > latestBucketObservedMs) latestBucketObservedMs = obsMs;
         const def = bucketDefs[metric];
         groups.push({
           id: metric,
@@ -291,7 +368,7 @@ function readCockpitQuotaPayload(home = os.homedir(), nowMs = Date.now()) {
     return {
       ok: true,
       source: 'cockpit-sqlite',
-      updatedAt: new Date(observedMs || nowMs).toISOString(),
+      updatedAt: new Date(latestBucketObservedMs || nowMs).toISOString(),
       gemini: geminiSummary,
       groups,
       geminiModels: geminiModels.slice(0, 8),
@@ -309,22 +386,13 @@ function createQuotaService(options = {}) {
   const home = options.homeDir || os.homedir();
   const disabled = Boolean(options.disabled);
   const cacheTtlMs = Number(options.cacheTtlMs) > 0 ? Number(options.cacheTtlMs) : CACHE_TTL_MS;
+  const stateDbPath = options.stateDbPath !== undefined
+    ? options.stateDbPath
+    : (!Array.isArray(options.tokenPaths) ? resolveAntigravityStateDbPath(home) : null);
 
-  let tokenCache = null; // { tokenPath, accessToken, expiresAtMs }
-  let quotaCache = null; // { fetchedAtMs, cockpitMtimeMs, data }
+  let tokenCache = null; // { cacheKey, accessToken, expiresAtMs }
+  let quotaCache = null; // { fetchedAtMs, stateFingerprint, data }
   let inflight = null;
-
-  function getCockpitDbMtimeMs() {
-    const dbPath = path.join(home, '.antigravity_cockpit', 'platform-quota-history-v1.sqlite');
-    let maxMtime = 0;
-    for (const p of [dbPath, `${dbPath}-wal`]) {
-      try {
-        const st = fs.statSync(p);
-        if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
-      } catch {}
-    }
-    return maxMtime;
-  }
 
   function resolveTokenPath() {
     if (Array.isArray(options.tokenPaths)) {
@@ -334,15 +402,43 @@ function createQuotaService(options = {}) {
     return list[0] || null;
   }
 
-  async function getAccessToken(tokenPath, tok) {
+  function resolveOAuthCredentials() {
+    const tokenPath = resolveTokenPath();
+    if (!tokenPath) return null;
+    const acpTok = readTokenFile(tokenPath);
+    const stateAuth = stateDbPath ? readAntigravityStateAuth(stateDbPath) : null;
+    if (stateAuth && stateAuth.refreshToken) {
+      return {
+        cacheKey: `state-vscdb:${stateAuth.email || 'unknown'}:${stateAuth.fingerprint}`,
+        source: 'antigravity-state-vscdb',
+        accountEmail: stateAuth.email || null,
+        clientId: acpTok.clientId,
+        clientSecret: acpTok.clientSecret,
+        refreshToken: stateAuth.refreshToken,
+        projectId: ''
+      };
+    }
+    const fp = crypto.createHash('sha256').update(acpTok.refreshToken).digest('hex').slice(0, 16);
+    return {
+      cacheKey: `acp-token:${tokenPath}:${fp}`,
+      source: 'acp-token',
+      accountEmail: null,
+      clientId: acpTok.clientId,
+      clientSecret: acpTok.clientSecret,
+      refreshToken: acpTok.refreshToken,
+      projectId: acpTok.projectId
+    };
+  }
+
+  async function getAccessToken(creds) {
     const nowMs = Date.now();
-    if (tokenCache && tokenCache.tokenPath === tokenPath && tokenCache.expiresAtMs > nowMs + TOKEN_REFRESH_BUFFER_MS) {
+    if (tokenCache && tokenCache.cacheKey === creds.cacheKey && tokenCache.expiresAtMs > nowMs + TOKEN_REFRESH_BUFFER_MS) {
       return tokenCache.accessToken;
     }
     const body = new URLSearchParams({
-      client_id: tok.clientId,
-      client_secret: tok.clientSecret,
-      refresh_token: tok.refreshToken,
+      client_id: creds.clientId,
+      client_secret: creds.clientSecret,
+      refresh_token: creds.refreshToken,
       grant_type: 'refresh_token'
     });
     const res = await fetchImpl('https://oauth2.googleapis.com/token', {
@@ -359,7 +455,7 @@ function createQuotaService(options = {}) {
     }
     const expiresInSec = Number(json.expires_in) || 3600;
     tokenCache = {
-      tokenPath,
+      cacheKey: creds.cacheKey,
       accessToken: json.access_token,
       expiresAtMs: nowMs + expiresInSec * 1000
     };
@@ -370,7 +466,7 @@ function createQuotaService(options = {}) {
     const headers = {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
-      'User-Agent': `antigravity/1.5.9 ${process.platform}/${process.arch}`
+      'User-Agent': `antigravity/2.36.0 ${process.platform}/${process.arch}`
     };
     const payload = JSON.stringify(projectId ? { project: projectId } : {});
     for (const ep of ENDPOINTS) {
@@ -403,48 +499,65 @@ function createQuotaService(options = {}) {
       };
     }
     const nowMs = Date.now();
-    const cockpitMtimeMs = !Array.isArray(options.tokenPaths) ? getCockpitDbMtimeMs() : 0;
-    const cockpitChanged = cockpitMtimeMs > 0 && cockpitMtimeMs !== (quotaCache?.cockpitMtimeMs || 0);
-    if (!force && !cockpitChanged && quotaCache && (nowMs - quotaCache.fetchedAtMs) < cacheTtlMs) {
+    const stateAuthNow = stateDbPath ? readAntigravityStateAuth(stateDbPath) : null;
+    const currentFingerprint = stateAuthNow ? `${stateAuthNow.email || ''}:${stateAuthNow.fingerprint}` : '';
+    const accountChanged = Boolean(currentFingerprint) && currentFingerprint !== (quotaCache?.stateFingerprint || '');
+    if (accountChanged) {
+      tokenCache = null;
+      quotaCache = null;
+    }
+
+    if (!force && !accountChanged && quotaCache && (nowMs - quotaCache.fetchedAtMs) < cacheTtlMs) {
       return quotaCache.data;
     }
 
-    // 优先同步读取本机 Antigravity Cockpit 实时只读库，文件一有写入立即直出，不进入 inflight Promise
-    if (!Array.isArray(options.tokenPaths)) {
-      const cockpitData = readCockpitQuotaPayload(home, nowMs);
-      if (cockpitData && cockpitData.ok) {
-        quotaCache = { fetchedAtMs: Date.now(), cockpitMtimeMs, data: cockpitData };
-        return cockpitData;
-      }
-    }
-
-    if (inflight) return inflight;
+    if (inflight && !accountChanged) return inflight;
 
     const req = (async () => {
       try {
-        const tokenPath = resolveTokenPath();
-        if (!tokenPath) {
-          const data = {
-            ok: false,
-            updatedAt: new Date().toISOString(),
-            gemini: null,
-            groups: [],
-            geminiModels: [],
-            error: '未找到 acp_token.json（请先用 Google 登录 Antigravity）'
-          };
-          quotaCache = { fetchedAtMs: Date.now(), data };
-          return data;
+        const creds = resolveOAuthCredentials();
+        if (creds) {
+          const accessToken = await getAccessToken(creds);
+          const [summaryJson, modelsJson] = await Promise.all([
+            postInternal(accessToken, creds.projectId, 'retrieveUserQuotaSummary'),
+            postInternal(accessToken, creds.projectId, 'fetchAvailableModels')
+          ]);
+          const data = buildQuotaPayload(summaryJson, modelsJson, Date.now());
+          if (data && data.ok) {
+            data.source = creds.source;
+            if (creds.accountEmail) data.accountEmail = creds.accountEmail;
+            quotaCache = { fetchedAtMs: Date.now(), stateFingerprint: currentFingerprint, data };
+            return data;
+          }
         }
-        const tok = readTokenFile(tokenPath);
-        const accessToken = await getAccessToken(tokenPath, tok);
-        const [summaryJson, modelsJson] = await Promise.all([
-          postInternal(accessToken, tok.projectId, 'retrieveUserQuotaSummary'),
-          postInternal(accessToken, tok.projectId, 'fetchAvailableModels')
-        ]);
-        const data = buildQuotaPayload(summaryJson, modelsJson, Date.now());
-        quotaCache = { fetchedAtMs: Date.now(), data };
+
+        // OAuth 不可用时再降级尝试本地 Cockpit 实时只读库（仅接受未过期的有效分组）
+        if (!Array.isArray(options.tokenPaths)) {
+          const cockpitData = readCockpitQuotaPayload(home, Date.now());
+          if (cockpitData && cockpitData.ok) {
+            quotaCache = { fetchedAtMs: Date.now(), stateFingerprint: currentFingerprint, data: cockpitData };
+            return cockpitData;
+          }
+        }
+
+        const data = {
+          ok: false,
+          updatedAt: new Date().toISOString(),
+          gemini: null,
+          groups: [],
+          geminiModels: [],
+          error: creds ? '未获取到有效额度数据' : '未找到 OAuth 登录凭据（请先用 Google 登录 Antigravity）'
+        };
+        quotaCache = { fetchedAtMs: Date.now(), stateFingerprint: currentFingerprint, data };
         return data;
       } catch (err) {
+        if (!Array.isArray(options.tokenPaths)) {
+          const cockpitData = readCockpitQuotaPayload(home, Date.now());
+          if (cockpitData && cockpitData.ok) {
+            quotaCache = { fetchedAtMs: Date.now(), stateFingerprint: currentFingerprint, data: cockpitData };
+            return cockpitData;
+          }
+        }
         const data = {
           ok: false,
           updatedAt: new Date().toISOString(),
@@ -453,7 +566,7 @@ function createQuotaService(options = {}) {
           geminiModels: quotaCache?.data?.geminiModels || [],
           error: err?.message || '获取限额失败'
         };
-        quotaCache = { fetchedAtMs: Date.now() - cacheTtlMs + 15_000, data };
+        quotaCache = { fetchedAtMs: Date.now() - cacheTtlMs + 15_000, stateFingerprint: currentFingerprint, data };
         return data;
       }
     })();
@@ -468,8 +581,11 @@ function createQuotaService(options = {}) {
   function getCachedOrTriggerRefresh() {
     if (disabled) return null;
     const nowMs = Date.now();
-    if (!quotaCache || (nowMs - quotaCache.fetchedAtMs) >= cacheTtlMs) {
-      void refresh(false);
+    const stateAuthNow = stateDbPath ? readAntigravityStateAuth(stateDbPath) : null;
+    const currentFingerprint = stateAuthNow ? `${stateAuthNow.email || ''}:${stateAuthNow.fingerprint}` : '';
+    const accountChanged = Boolean(currentFingerprint) && currentFingerprint !== (quotaCache?.stateFingerprint || '');
+    if (accountChanged || !quotaCache || (nowMs - quotaCache.fetchedAtMs) >= cacheTtlMs) {
+      void refresh(accountChanged);
     }
     return quotaCache ? quotaCache.data : {
       ok: false,
@@ -492,5 +608,7 @@ module.exports = {
   createQuotaService,
   buildQuotaPayload,
   formatResetIn,
-  discoverDefaultTokenPaths
+  discoverDefaultTokenPaths,
+  resolveAntigravityStateDbPath,
+  readAntigravityStateAuth
 };
