@@ -624,7 +624,18 @@ function createLogScanner(options = {}) {
     }
 
     const machineFilter = query.machine || '';
-    const precise = usageIndex ? preciseBuckets(usageIndex, todayDate, { machine: machineFilter }) : null;
+    const workspaceFilter = query.workspace || '';
+    const modelFilter = query.model || '';
+    const categoryFilter = query.category || '';
+    const precise = usageIndex
+      ? preciseBuckets(usageIndex, todayDate, {
+          machine: machineFilter,
+          workspace: workspaceFilter,
+          model: modelFilter,
+          category: categoryFilter,
+          fxCny
+        })
+      : null;
 
     if (usageIndex && activeConvId) {
       activeBuckets = eventsToBuckets(usageIndex.events, activeConvId);

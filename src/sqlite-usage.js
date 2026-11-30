@@ -487,14 +487,30 @@ function aggregateUsage(index, options = {}) {
 function preciseBuckets(index, todayDate, options = {}) {
   const ranges = ['today', 'month', 'year', 'all'];
   const machine = options.machine || '';
+  const workspace = options.workspace || '';
+  const model = options.model || '';
+  const category = options.category || '';
+  const fxCny = options.fxCny;
   const out = {};
   for (const range of ranges) {
-    out[range === 'all' ? 'allTime' : range] = aggregateUsage(index, { todayDate, range, grain: 'day', machine });
+    out[range === 'all' ? 'allTime' : range] = aggregateUsage(index, {
+      todayDate,
+      range,
+      grain: 'day',
+      machine,
+      workspace,
+      model,
+      category,
+      fxCny
+    });
   }
   const daily = {};
   for (const ev of index.events) {
     if (ev.estimated) continue;
     if (machine && ev.machine !== machine) continue;
+    if (workspace && ev.workspace !== workspace) continue;
+    if (model && ev.model !== model) continue;
+    if (category && ev.category !== category) continue;
     let day = daily[ev.date];
     if (!day) {
       day = { input: 0, cache: 0, output: 0, steps: 0 };
