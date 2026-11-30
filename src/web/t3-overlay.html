@@ -26,9 +26,10 @@
     #ag-ledger-board:not([data-open="1"]) {
       display: none !important;
     }
-    /* 展开态：隐藏顶栏微条，大看板居中充满悬浮窗 */
+    /* 展开态：保留顶栏微条在原位，大看板紧贴其正下方展开 */
     html.ag-ledger-panel-open #ag-ledger-dock {
-      display: none !important;
+      display: inline-flex !important;
+      z-index: 2147483647 !important;
     }
     #ag-ledger-backdrop {
       background: transparent !important;
@@ -37,12 +38,12 @@
     }
     #ag-ledger-board[data-open="1"] {
       display: flex !important;
-      top: 6px !important;
+      top: 42px !important;
       left: 50% !important;
       right: auto !important;
       transform: translateX(-50%) !important;
       width: min(940px, calc(100vw - 16px)) !important;
-      max-height: calc(100vh - 14px) !important;
+      max-height: calc(100vh - 50px) !important;
     }
   </style>
 </head>

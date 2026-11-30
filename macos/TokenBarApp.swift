@@ -116,7 +116,7 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
   private let targetBundleId = "com.google.antigravity"
 
   private var collapsedSize = NSSize(width: 460, height: 34)
-  private let expandedSize = NSSize(width: 960, height: 790)
+  private let expandedSize = NSSize(width: 960, height: 826)
 
   private var rightMargin: CGFloat = {
     if UserDefaults.standard.object(forKey: "atb_right_margin_v1") == nil { return 190 }
@@ -462,7 +462,8 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
       let safeMinY = qRect.minY < 20 ? 28 : qRect.minY
       let centerX = qRect.midX - size.width / 2
       let clampedX = max(qRect.minX + 12, min(qRect.maxX - size.width - 12, centerX))
-      let topY = primaryScreenH - safeMinY - (isThisExpanded ? 32 : 4)
+      // 展开与收起保持同一顶边，确保顶部横条纹丝不动留在原位
+      let topY = primaryScreenH - safeMinY - 4
       let nextFrame = NSRect(
         x: clampedX,
         y: topY - size.height,
