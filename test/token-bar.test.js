@@ -442,13 +442,13 @@ test('7. 方案 B 跨机共享账本（shared-ledger）：按机器×月份分�
     // 1. 导出本机 windows 数据（包含 2 个月）
     const winIndex = {
       events: [
-        { date: '2026-10-28', convId: 'conv-1', model: 'Gemini 4 Carbon', workspace: '老王Win库', category: '主对话', input: 100000, thinking: 1000, output: 2000, cacheRead: 300000, estimated: false },
-        { date: '2026-11-19', convId: 'conv-2', model: 'Gemini 4 Neon', workspace: '老王Win库', category: '主对话', input: 200000, thinking: 2000, output: 4000, cacheRead: 400000, estimated: false },
-        { date: '2026-11-19', convId: 'conv-2', model: 'Gemini 4 Neon', workspace: '老王Win库', category: '主对话', input: 100000, thinking: 1000, output: 1000, cacheRead: 200000, estimated: false }
+        { date: '2026-10-28', convId: 'conv-1', model: 'Gemini 4 Carbon', workspace: 'workspace-alpha', category: '主对话', input: 100000, thinking: 1000, output: 2000, cacheRead: 300000, estimated: false },
+        { date: '2026-11-19', convId: 'conv-2', model: 'Gemini 4 Neon', workspace: 'workspace-alpha', category: '主对话', input: 200000, thinking: 2000, output: 4000, cacheRead: 400000, estimated: false },
+        { date: '2026-11-19', convId: 'conv-2', model: 'Gemini 4 Neon', workspace: 'workspace-alpha', category: '主对话', input: 100000, thinking: 1000, output: 1000, cacheRead: 200000, estimated: false }
       ],
       scannedFiles: 2,
       models: ['Gemini 4 Carbon', 'Gemini 4 Neon'],
-      workspaces: ['老王Win库'],
+      workspaces: ['workspace-alpha'],
       categories: ['主对话']
     };
     const exported = shared.exportLocalUsageToShared(winIndex, { ledgerDir, machineId: 'windows' });
@@ -471,8 +471,8 @@ test('7. 方案 B 跨机共享账本（shared-ledger）：按机器×月份分�
         month: '2026-11',
         updatedAt: '2026-11-19T12:00:00.000Z',
         rows: [
-          { date: '2026-11-19', convId: 'conv-mac-1', model: 'Claude 4.6 Opus', workspace: '老王本地库m3', category: '主对话', input: 500000, thinking: 5000, output: 10000, cacheRead: 1000000, responses: 5, estimatedResponses: 0 },
-          { date: '2026-11-19', convId: 'conv-2', model: 'Gemini 4 Neon', workspace: '老王Win库', category: '主对话', input: 50000, thinking: 500, output: 500, cacheRead: 100000, responses: 1, estimatedResponses: 0 }
+          { date: '2026-11-19', convId: 'conv-mac-1', model: 'Claude 4.6 Opus', workspace: 'workspace-beta', category: '主对话', input: 500000, thinking: 5000, output: 10000, cacheRead: 1000000, responses: 5, estimatedResponses: 0 },
+          { date: '2026-11-19', convId: 'conv-2', model: 'Gemini 4 Neon', workspace: 'workspace-alpha', category: '主对话', input: 50000, thinking: 500, output: 500, cacheRead: 100000, responses: 1, estimatedResponses: 0 }
         ]
       }, null, 2)
     );

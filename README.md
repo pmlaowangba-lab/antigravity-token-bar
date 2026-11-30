@@ -65,12 +65,20 @@ npm start
 npm test
 ```
 
-## 跨机共享账本多端同步（Windows + MacBook + iMac）
+## 跨机共享账本多端同步（可选）
 
-各台机器共用 Obsidian 知识库私仓 `laowang-obsidian` 下的 `04-素材工具/token-ledger/machines/<machineId>/<YYYY-MM>.json` 合并全量 Token 与费用：
+每个用户都可以指定自己的任意同步目录（如 Git 仓库、iCloud、Dropbox、Obsidian Vault 等），用于按 `machines/<machineId>/<YYYY-MM>.json` 存放脱敏分片并自动合并多机 Token 与费用：
 
-1. **每次出站同步前**：保持本机 `node src/server.js` 运行或请求一次 `http://127.0.0.1:19825/api/snapshot?fresh=1`，将本机最新分片导出到 vault `04-素材工具/token-ledger/machines/<machineId>/`；随知识库 `--sync-to-repo` + `git add -A` + `commit` + `push` 一并传到 GitHub。
-2. **每次入站拉取后**：在 `laowang-obsidian` 执行 `git pull --ff-only origin main` 与 `bootstrap_laowang_obsidian.py --sync-from-repo`（将其他机器分片落盘），再重启 `node src/server.js` 或请求一次 `http://127.0.0.1:19825/api/snapshot?fresh=1`，页面刷新后看板筛选栏即可看到 `全部机器 ▾` 并自动去重合并多机数据。
+1. **配置个人同步目录**（二选一，均不进入代码仓库）：
+   - 在本机创建 `~/.antigravity-token-bar/config.json`：
+     ```json
+     {
+       "sharedLedgerDir": "/path/to/your/sync-folder/token-ledger",
+       "machineId": "my-macbook"
+     }
+     ```
+   - 或启动时传入环境变量：`ATB_SHARED_LEDGER_DIR=/path/to/your/sync-folder/token-ledger ATB_MACHINE_ID=my-macbook node src/server.js`
+2. **多机同步**：启动服务或访问 `http://127.0.0.1:19825/api/snapshot?fresh=1` 即会自动导出本机分片并去重合并该目录下所有机器的分片；未配置时默认纯本机运行。
 
 ## 目录结构
 

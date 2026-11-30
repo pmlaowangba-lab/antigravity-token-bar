@@ -20,64 +20,40 @@ function sanitizeLabel(raw, fallback) {
 }
 
 /**
- * 动态定位本机 Obsidian Vault 下的 `04-素材工具/token-ledger`，避免硬编码用户路径。
- * 目录约定：{vaultParent}/laowang-local/code/antigravity-token-bar → 向上 3 级即 vaultParent。
+ * 解析当前用户的跨机共享账本配置（完全面向多用户开源，无任何硬编码个人目录）。
+ * 优先级：
+ *   1. 环境变量 `ATB_SHARED_LEDGER_DIR` / `ATB_MACHINE_ID`
+ *   2. 用户个人配置文件 `~/.antigravity-token-bar/config.json`
+ *      示例：{ "sharedLedgerDir": "/path/to/your/sync-folder/token-ledger", "machineId": "my-mac" }
+ *   3. 未配置时返回空 `ledgerDir`，保持纯本机运行，不触碰用户其他目录。
  */
-function detectVaultAndMachine(repoRoot) {
-  const root = repoRoot || path.resolve(__dirname, '..');
-  const candidateParents = [path.resolve(root, '..', '..', '..')];
-  if (!repoRoot) {
-    const home = os.homedir();
-    for (const extra of [path.join(home, 'Public'), home]) {
-      if (!candidateParents.includes(extra)) candidateParents.push(extra);
-    }
+function readUserLedgerConfig(configPath) {
+  const filePath = configPath || path.join(os.homedir(), '.antigravity-token-bar', 'config.json');
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
   }
-  let matchedVault = '';
-  let detectedMachine = '';
+}
 
-  for (const vaultParent of candidateParents) {
-    if (matchedVault) break;
-    try {
-      const entries = fs.readdirSync(vaultParent, { withFileTypes: true });
-      for (const ent of entries) {
-        if (!ent.isDirectory() || ent.name === 'laowang-local') continue;
-        const candidate = path.join(vaultParent, ent.name);
-        const hasTools = fs.existsSync(path.join(candidate, '04-素材工具'));
-        const hasProfiles = fs.existsSync(path.join(candidate, 'machine-profiles.json'));
-        if (hasTools && (hasProfiles || fs.existsSync(path.join(candidate, 'AGENTS.md')))) {
-          matchedVault = candidate;
-          if (hasProfiles) {
-            try {
-              const prof = JSON.parse(fs.readFileSync(path.join(candidate, 'machine-profiles.json'), 'utf8'));
-              const profiles = (prof && prof.profiles) || {};
-              for (const [key, item] of Object.entries(profiles)) {
-                if (!item || typeof item !== 'object') continue;
-                if (item.obsidianVaultName === ent.name || path.resolve(item.vaultPath || '') === path.resolve(candidate)) {
-                  detectedMachine = key;
-                  break;
-                }
-              }
-            } catch {
-              // 忽略 profile 解析失败
-            }
-          }
-          break;
-        }
-      }
-    } catch {
-      // 忽略目录扫描异常
-    }
-  }
+function detectVaultAndMachine(optionsOrPath) {
+  const configPath = typeof optionsOrPath === 'string' && optionsOrPath.endsWith('.json')
+    ? optionsOrPath
+    : (optionsOrPath && typeof optionsOrPath === 'object' ? optionsOrPath.configPath : undefined);
+  const userCfg = readUserLedgerConfig(configPath);
 
   const envDir = process.env.ATB_SHARED_LEDGER_DIR ? path.resolve(process.env.ATB_SHARED_LEDGER_DIR) : '';
-  const ledgerDir = envDir || (matchedVault ? path.join(matchedVault, '04-素材工具', 'token-ledger') : '');
+  const cfgDir = userCfg.sharedLedgerDir ? path.resolve(String(userCfg.sharedLedgerDir).replace(/^~(?=$|[\\/])/, os.homedir())) : '';
+  const ledgerDir = envDir || cfgDir || '';
   const machineId = sanitizeMachineId(
     process.env.ATB_MACHINE_ID ||
-      detectedMachine ||
+      userCfg.machineId ||
       (process.platform === 'win32' ? 'windows' : os.hostname())
   );
 
-  return { ledgerDir, machineId, vaultDir: matchedVault };
+  return { ledgerDir, machineId, vaultDir: '' };
 }
 
 function rowKey(r) {
