@@ -903,18 +903,46 @@
     if (refs.quota && refs.quota.innerHTML !== boardHtml) refs.quota.innerHTML = boardHtml;
   }
 
+  function normalizeApiQuotaGroups(data) {
+    if (!data || !Array.isArray(data.groups) || !data.groups.length) return [];
+    const byFamily = new Map();
+    for (const g of data.groups) {
+      const displayName = g.isGemini ? 'Gemini' : (g.family || 'Claude/GPT');
+      let entry = byFamily.get(displayName);
+      if (!entry) {
+        entry = { displayName, buckets: [] };
+        byFamily.set(displayName, entry);
+      }
+      let win = String(g.window || '').toLowerCase();
+      if (win !== '5h' && win !== 'weekly' && win !== 'daily') win = 'weekly';
+      const ms = g.resetTime ? Date.parse(g.resetTime) : NaN;
+      entry.buckets.push({
+        window: win,
+        remaining: { case: 'remainingFraction', value: Number(g.remainingPercent || 0) / 100 },
+        resetTime: Number.isFinite(ms) ? { seconds: Math.floor(ms / 1000) } : null
+      });
+    }
+    return Array.from(byFamily.values());
+  }
+
   async function refreshQuota(force) {
     const now = Date.now();
     if (!force && quotaState.groups && quotaState.at && now - quotaState.at < 4000) return;
     const svc = findQuotaService();
-    if (!svc) {
-      renderQuota();
-      return;
-    }
     try {
-      const raw = await svc.retrieveUserQuotaSummary(true);
-      const groups = (raw && raw.response && raw.response.groups) || [];
-      quotaState = { at: Date.now(), groups, error: groups.length ? '' : '暂无额度信息' };
+      let groups = [];
+      if (svc) {
+        const raw = await svc.retrieveUserQuotaSummary(Boolean(force));
+        groups = (raw && raw.response && raw.response.groups) || [];
+      } else {
+        const res = await fetch(`${API_BASE}/api/quota${force ? '?force=1' : ''}`, { cache: 'no-store' });
+        if (res.ok) groups = normalizeApiQuotaGroups(await res.json());
+      }
+      if (groups.length) {
+        quotaState = { at: Date.now(), groups, error: '' };
+      } else if (!quotaState.groups) {
+        quotaState = { at: Date.now(), groups: null, error: '暂无额度信息' };
+      }
     } catch (e) {
       quotaService = null;
       if (!quotaState.groups) quotaState = { at: Date.now(), groups: null, error: '额度读取失败' };
@@ -1370,6 +1398,12 @@
       if (data && data.ok) {
         state.snapshot = data;
         state.apiOk = true;
+        if ((!quotaState.groups || !quotaState.groups.length) && data.quota) {
+          const fallbackGroups = normalizeApiQuotaGroups(data.quota);
+          if (fallbackGroups.length) {
+            quotaState = { at: Date.now(), groups: fallbackGroups, error: '' };
+          }
+        }
       }
     } catch (e) {
       state.apiOk = false;

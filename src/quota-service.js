@@ -124,35 +124,109 @@ function buildQuotaPayload(summaryJson, modelsJson, nowMs = Date.now()) {
   }
 
   const geminiModels = [];
+  const gemini5hModels = [];
+  const geminiWeeklyModels = [];
   const otherModels = [];
   const rawModels = modelsJson && typeof modelsJson === 'object' ? (modelsJson.models || {}) : {};
 
   for (const [modelId, m] of Object.entries(rawModels)) {
     if (!m || typeof m !== 'object') continue;
     if (modelId.startsWith('tab_')) continue;
-    const q = m.quotaInfo || m.weeklyQuotaInfo;
-    if (!q) continue;
-    const pct = clampPct(q.remainingFraction);
-    if (pct == null) continue;
-
     const isGemini = m.modelProvider === 'MODEL_PROVIDER_GOOGLE' || /^gemini-/i.test(modelId);
-    const item = {
-      id: modelId,
-      name: m.displayName || modelId,
-      remainingPercent: pct,
-      resetTime: q.resetTime || null,
-      resetInText: formatResetIn(q.resetTime, nowMs),
-      tone: quotaTone(pct)
-    };
-    if (isGemini) geminiModels.push(item);
-    else otherModels.push(item);
+
+    const q5h = m.quotaInfo || null;
+    const qWeekly = m.weeklyQuotaInfo || null;
+    const primaryQ = q5h || qWeekly;
+    if (!primaryQ) continue;
+
+    const pct = clampPct(primaryQ.remainingFraction);
+    if (pct != null) {
+      const item = {
+        id: modelId,
+        name: m.displayName || modelId,
+        remainingPercent: pct,
+        resetTime: primaryQ.resetTime || null,
+        resetInText: formatResetIn(primaryQ.resetTime, nowMs),
+        tone: quotaTone(pct)
+      };
+      if (isGemini) geminiModels.push(item);
+      else otherModels.push(item);
+    }
+
+    if (isGemini) {
+      if (q5h) {
+        const p5 = clampPct(q5h.remainingFraction);
+        if (p5 != null) {
+          const resetMs = q5h.resetTime ? Date.parse(q5h.resetTime) : NaN;
+          const isLongWindow = Number.isFinite(resetMs) && (resetMs - nowMs) > 24 * 3600 * 1000;
+          const entry = {
+            id: modelId,
+            name: m.displayName || modelId,
+            remainingPercent: p5,
+            resetTime: q5h.resetTime || null,
+            resetInText: formatResetIn(q5h.resetTime, nowMs),
+            tone: quotaTone(p5)
+          };
+          if (isLongWindow && !qWeekly) geminiWeeklyModels.push(entry);
+          else gemini5hModels.push(entry);
+        }
+      }
+      if (qWeekly) {
+        const pw = clampPct(qWeekly.remainingFraction);
+        if (pw != null) {
+          geminiWeeklyModels.push({
+            id: modelId,
+            name: m.displayName || modelId,
+            remainingPercent: pw,
+            resetTime: qWeekly.resetTime || null,
+            resetInText: formatResetIn(qWeekly.resetTime, nowMs),
+            tone: quotaTone(pw)
+          });
+        }
+      }
+    }
   }
 
   geminiModels.sort((a, b) => a.remainingPercent - b.remainingPercent || a.name.localeCompare(b.name));
+  gemini5hModels.sort((a, b) => a.remainingPercent - b.remainingPercent || a.name.localeCompare(b.name));
+  geminiWeeklyModels.sort((a, b) => a.remainingPercent - b.remainingPercent || a.name.localeCompare(b.name));
 
-  // 若 summary 中尚未返回 Gemini 组，则由 fetchAvailableModels 中的 Gemini 模型聚合生成
-  const hasGeminiGroup = groups.some(g => g.isGemini);
-  if (!hasGeminiGroup && geminiModels.length > 0) {
+  // 若 summary 中尚未返回 Gemini 的 5小时 / 周限额组，则由 fetchAvailableModels 分别补齐
+  const hasGemini5h = groups.some(g => g.isGemini && g.window === '5h');
+  const hasGeminiWeekly = groups.some(g => g.isGemini && g.window === 'weekly');
+
+  if (!hasGeminiWeekly && geminiWeeklyModels.length > 0) {
+    const worstW = geminiWeeklyModels[0];
+    groups.unshift({
+      id: 'gemini-weekly',
+      family: 'Gemini',
+      isGemini: true,
+      window: 'weekly',
+      windowLabel: '周限额',
+      label: 'Gemini · 周限额',
+      remainingPercent: worstW.remainingPercent,
+      resetTime: worstW.resetTime,
+      resetInText: worstW.resetInText,
+      tone: quotaTone(worstW.remainingPercent)
+    });
+  }
+  if (!hasGemini5h && gemini5hModels.length > 0) {
+    const worst5 = gemini5hModels[0];
+    groups.unshift({
+      id: 'gemini-5h',
+      family: 'Gemini',
+      isGemini: true,
+      window: '5h',
+      windowLabel: '5小时',
+      label: 'Gemini · 5小时',
+      remainingPercent: worst5.remainingPercent,
+      resetTime: worst5.resetTime,
+      resetInText: worst5.resetInText,
+      tone: quotaTone(worst5.remainingPercent)
+    });
+  }
+  const hasAnyGeminiGroup = groups.some(g => g.isGemini);
+  if (!hasAnyGeminiGroup && geminiModels.length > 0) {
     const worst = geminiModels[0];
     groups.unshift({
       id: 'gemini-models-quota',
@@ -260,6 +334,82 @@ function readAntigravityStateAuth(stateDbPath) {
     if (!refreshToken) return null;
     const fingerprint = crypto.createHash('sha256').update(refreshToken).digest('hex').slice(0, 16);
     return { refreshToken, email, fingerprint };
+  } catch {
+    return null;
+  } finally {
+    try { db && db.close(); } catch {}
+  }
+}
+
+function findMatchingCockpitGeminiWeekly(home = os.homedir(), existingGroups = [], nowMs = Date.now()) {
+  if (!DatabaseSync || !Array.isArray(existingGroups) || existingGroups.length === 0) return null;
+  const dbPath = path.join(home, '.antigravity_cockpit', 'platform-quota-history-v1.sqlite');
+  if (!fs.existsSync(dbPath)) return null;
+
+  const ref3pW = existingGroups.find(g => g.id === '3p-weekly' && g.resetTime);
+  const refGem5 = existingGroups.find(g => g.isGemini && g.window === '5h' && g.resetTime);
+  const ref3pResetMs = ref3pW ? Date.parse(ref3pW.resetTime) : NaN;
+  const refGem5ResetMs = refGem5 ? Date.parse(refGem5.resetTime) : NaN;
+  if (!Number.isFinite(ref3pResetMs) && !Number.isFinite(refGem5ResetMs)) return null;
+
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const accounts = db.prepare(
+      "SELECT account_id, MAX(observed_at) AS ts FROM quota_observations WHERE platform='antigravity' GROUP BY account_id ORDER BY ts DESC LIMIT 10"
+    ).all();
+
+    for (const acc of accounts) {
+      if (!acc || !acc.account_id) continue;
+      const observedMs = Number(acc.ts) || 0;
+      if (observedMs > 0 && (nowMs - observedMs) > 6 * 3600 * 1000) continue;
+
+      const rows = db.prepare(`
+        SELECT q.metric, q.remaining, q.reset_at, q.observed_at
+        FROM quota_observations q
+        INNER JOIN (
+          SELECT metric, MAX(observed_at) AS max_ts
+          FROM quota_observations
+          WHERE platform='antigravity' AND account_id=?
+          GROUP BY metric
+        ) m ON q.metric = m.metric AND q.observed_at = m.max_ts
+        WHERE q.platform='antigravity' AND q.account_id=?
+          AND q.metric IN ('gemini-5h', 'gemini-weekly', '3p-weekly')
+      `).all(acc.account_id, acc.account_id);
+
+      const byMetric = new Map(rows.map(r => [String(r.metric), r]));
+      const gemW = byMetric.get('gemini-weekly');
+      if (!gemW) continue;
+
+      // 通过 3p-weekly 或 gemini-5h 的 reset_at 精确匹配同一账号（误差 <= 120s），绝不跨号串数据
+      let matched = false;
+      const row3p = byMetric.get('3p-weekly');
+      if (Number.isFinite(ref3pResetMs) && row3p && Number(row3p.reset_at) > 0) {
+        if (Math.abs(Number(row3p.reset_at) - ref3pResetMs) <= 120_000) matched = true;
+      }
+      const rowGem5 = byMetric.get('gemini-5h');
+      if (!matched && Number.isFinite(refGem5ResetMs) && rowGem5 && Number(rowGem5.reset_at) > 0) {
+        if (Math.abs(Number(rowGem5.reset_at) - refGem5ResetMs) <= 120_000) matched = true;
+      }
+      if (!matched) continue;
+
+      const pct = Math.max(0, Math.min(100, Math.round(Number(gemW.remaining))));
+      if (!Number.isFinite(pct)) continue;
+      const resetIso = Number(gemW.reset_at) > 0 ? new Date(Number(gemW.reset_at)).toISOString() : null;
+      return {
+        id: 'gemini-weekly',
+        family: 'Gemini',
+        isGemini: true,
+        window: 'weekly',
+        windowLabel: '周限额',
+        label: 'Gemini · 周限额',
+        remainingPercent: pct,
+        resetTime: resetIso,
+        resetInText: formatResetIn(resetIso, nowMs),
+        tone: quotaTone(pct)
+      };
+    }
+    return null;
   } catch {
     return null;
   } finally {
@@ -524,6 +674,27 @@ function createQuotaService(options = {}) {
           ]);
           const data = buildQuotaPayload(summaryJson, modelsJson, Date.now());
           if (data && data.ok) {
+            const hasGemWeekly = (data.groups || []).some(g => g.isGemini && g.window === 'weekly');
+            if (!hasGemWeekly && !Array.isArray(options.tokenPaths)) {
+              const matchedWeekly = findMatchingCockpitGeminiWeekly(home, data.groups, Date.now());
+              if (matchedWeekly) {
+                const gem5Idx = data.groups.findIndex(g => g.isGemini && g.window === '5h');
+                if (gem5Idx >= 0) data.groups.splice(gem5Idx + 1, 0, matchedWeekly);
+                else data.groups.unshift(matchedWeekly);
+                const geminiGroups = data.groups.filter(g => g.isGemini);
+                if (geminiGroups.length > 0) {
+                  const lowest = [...geminiGroups].sort((a, b) => a.remainingPercent - b.remainingPercent)[0];
+                  data.gemini = {
+                    remainingPercent: lowest.remainingPercent,
+                    resetTime: lowest.resetTime,
+                    resetInText: lowest.resetInText,
+                    tone: lowest.tone,
+                    label: lowest.label,
+                    modelsCount: (data.geminiModels || []).length
+                  };
+                }
+              }
+            }
             data.source = creds.source;
             if (creds.accountEmail) data.accountEmail = creds.accountEmail;
             quotaCache = { fetchedAtMs: Date.now(), stateFingerprint: currentFingerprint, data };
