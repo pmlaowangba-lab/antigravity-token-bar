@@ -331,13 +331,18 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
     }.resume()
   }
 
+  private static let ignoredDialogTitles: Set<String> = [
+    "保存", "打开", "另存为", "导出", "选择",
+    "save", "open", "save as", "export", "choose", "open file", "open folder"
+  ]
+
   private func findAllAntigravityWindows(pid: pid_t) -> [(windowId: CGWindowID, rect: CGRect, occluded: Bool)] {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
       return []
     }
     let selfPid = ProcessInfo.processInfo.processIdentifier
     var coveringWindows: [CGRect] = []
-    var results: [(windowId: CGWindowID, rect: CGRect, occluded: Bool)] = []
+    var rawAgyWindows: [(windowId: CGWindowID, rect: CGRect, occluded: Bool, title: String)] = []
 
     for entry in list {
       let ownerPid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1
@@ -355,15 +360,35 @@ final class AppController: NSObject, NSApplicationDelegate, WKNavigationDelegate
         if w >= 420 && h >= 280,
            let widNum = entry[kCGWindowNumber as String] as? NSNumber {
           let wid = CGWindowID(widNum.uint32Value)
+          let title = (entry[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
           let probe = CGPoint(x: rect.midX, y: rect.minY + 18)
           let occluded = coveringWindows.contains { $0.contains(probe) }
-          results.append((wid, rect, occluded))
+          rawAgyWindows.append((wid, rect, occluded, title))
         }
-        // 前面的 Antigravity 窗口也会遮挡后面的 Antigravity 窗口
         coveringWindows.append(rect)
       } else {
         coveringWindows.append(rect)
       }
+    }
+
+    // 过滤嵌套在主窗口内部的保存/打开/模态弹窗（如 NSSavePanel/NSOpenPanel），避免在弹窗顶部重复贴悬浮条挡住输入框
+    var results: [(windowId: CGWindowID, rect: CGRect, occluded: Bool)] = []
+    for (idx, win) in rawAgyWindows.enumerated() {
+      if !win.title.isEmpty && Self.ignoredDialogTitles.contains(win.title.lowercased()) {
+        continue
+      }
+      let isNestedDialog = rawAgyWindows.enumerated().contains { (otherIdx, parent) in
+        // 仅检查 Z 序位于其后的更大 Antigravity 宿主窗口
+        guard otherIdx > idx else { return false }
+        let smallerThanParent = (win.rect.width < parent.rect.width * 0.88) && (win.rect.height < parent.rect.height * 0.92)
+        let insideHorizontally = win.rect.minX >= parent.rect.minX - 24 && win.rect.maxX <= parent.rect.maxX + 24
+        let belowParentTop = win.rect.minY >= parent.rect.minY + 24 && win.rect.maxY <= parent.rect.maxY + 60
+        return smallerThanParent && insideHorizontally && belowParentTop
+      }
+      if isNestedDialog {
+        continue
+      }
+      results.append((win.windowId, win.rect, win.occluded))
     }
 
     return results
