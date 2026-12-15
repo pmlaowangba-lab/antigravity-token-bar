@@ -362,7 +362,8 @@ function findMatchingCockpitGeminiWeekly(home = os.homedir(), existingGroups = [
     for (const acc of accounts) {
       if (!acc || !acc.account_id) continue;
       const observedMs = Number(acc.ts) || 0;
-      if (observedMs > 0 && (nowMs - observedMs) > 6 * 3600 * 1000) continue;
+      // 超过 7 天的陈旧观测跳过；周限额在 reset_at 未过期前均有效，不因 6 小时未开 Cockpit 而丢失
+      if (observedMs > 0 && (nowMs - observedMs) > 7 * 24 * 3600 * 1000) continue;
 
       const rows = db.prepare(`
         SELECT q.metric, q.remaining, q.reset_at, q.observed_at
@@ -380,6 +381,9 @@ function findMatchingCockpitGeminiWeekly(home = os.homedir(), existingGroups = [
       const byMetric = new Map(rows.map(r => [String(r.metric), r]));
       const gemW = byMetric.get('gemini-weekly');
       if (!gemW) continue;
+      // 若周限额重置时间已过期且观测超过 6 小时，视为已跨周，不再展示旧周数据
+      const gemWResetMs = Number(gemW.reset_at) || 0;
+      if (gemWResetMs > 0 && gemWResetMs <= nowMs && (nowMs - observedMs) > 6 * 3600 * 1000) continue;
 
       // 通过 3p-weekly 或 gemini-5h 的 reset_at 精确匹配同一账号（误差 <= 120s），绝不跨号串数据
       let matched = false;
